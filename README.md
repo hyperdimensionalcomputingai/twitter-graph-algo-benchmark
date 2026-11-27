@@ -12,7 +12,7 @@ The data is [SNAP's Twitter graph](https://snap.stanford.edu/data/ego-Twitter.ht
 2. **Rank:** run undirected PageRank on that subgraph (damping 0.85, tolerance 1e-6, at most 100 iterations).
 3. **Core filter:** keep the subgraph edges that touch an account whose score clears a second cutoff.
 
-Graphistry doesn't publish its cutoffs, so the seed cutoff is swept over the 90th, 95th and 99th degree percentiles. The core cutoff is the 99.95th percentile of scores in each subgraph.
+The seed cutoff is swept over the 90th, 95th and 99th degree percentiles. The core cutoff is the 99.95th percentile of scores in each subgraph.
 
 ## Results
 
@@ -32,7 +32,30 @@ Each engine starts a timed run from different data:
 - lance-csr scans the Lance files on every run, with its CSR index off.
 - Neo4j builds a new GDS projection on every run, and community GDS is limited to 4 cores.
 
-The write-up covers these differences in detail.
+### Where the time is spent
+
+`profile_twitter.py` profiles one warm run of each pipeline at the p95 cutoff (1.55M edge rows):
+
+| Step | GFQL CPU (pandas + igraph) | lance-csr + icebug |
+|---|---|---|
+| Traversal filters | 0.370 s | 0.019 s (core filter only) |
+| Build the algorithm's graph | 0.561 s | 0.060 s (seed scan 0.015 s + CSR build 0.045 s) |
+| PageRank | 0.196 s | 0.021 s |
+| Scores back into frames | 0.665 s | – |
+| **Total, unprofiled median** | **1.501 s** | **0.110 s** |
+
+On GFQL CPU, PageRank takes only about 11% of the run. About 68% goes to moving data between pandas and igraph:
+
+- `to_igraph` builds the igraph graph through pandas `to_dict`, which turns each edge value into a Python object.
+- `from_igraph` rebuilds the whole edge frame after PageRank, although the pipeline only needs one new column of node scores.
+
+lance-csr + icebug never leaves columnar memory:
+
+- lance-csr scans the Lance files and builds the weighted CSR in Rust. Its largest cost (about 45 ms) is real work: mapping account IDs to dense indices, folding duplicate rows into weights, and sorting the adjacency lists.
+- `Graph.fromCSR` reads the Arrow buffers without a copy, in about 50 µs.
+- icebug's multi-threaded PageRank finishes in 21 ms, compared with igraph's 196 ms on the same subgraph.
+
+The next target is CSR construction, which is now the largest single step. We didn't test GFQL on a GPU, where cuDF and cuGraph keep the data on the device and avoid most of the conversion cost.
 
 ## Running it
 
